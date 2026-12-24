@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Build the bounded MT7981 DMA experiment; verify both PDA and container CRC."""
 from pathlib import Path
-import hashlib, struct, subprocess, sys, zlib
+import hashlib, struct, sys, zlib
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT/'tools'))
 from wm_regions import parse
+from assemble import LOAD_VA, assemble
 out = Path(sys.argv[1] if len(sys.argv)>1 else '/tmp/owrt-window-dma')
 pool = '--pool' in sys.argv[2:]
 out.mkdir(parents=True, exist_ok=True)
@@ -13,22 +14,14 @@ assert hashlib.md5(b).hexdigest() == 'e11d45ca356de61d17b1024097ef8137'
 regions = parse(b)
 def offset(va):
     return next(start+va-addr for _,addr,n,start,end in regions if addr<=va<addr+n)
-def run(tool,*args):
-    subprocess.run([str(ROOT/'tools'/('nds32-'+tool)),*map(str,args)],check=True)
-run('as','-EL','-o',out/'dma.o',ROOT/'firmware/streaming/window_dma.S')
-run('ld','-L',ROOT/'tools/ldscripts','--no-relax','-Ttext=0xe009b000',
-    '--defsym=command_resume=0xe006cf6c','--defsym=command_null=0xe006cfa2',
-    '--defsym=packet_alloc=0xe003d500','--defsym=packet_free=0xe003d57a',
-    '--defsym=reclaim=0x0081b5b2','-e','command','-o',out/'dma.elf',out/'dma.o')
-run('objcopy','-O','binary',out/'dma.elf',out/'dma.bin')
-code=(out/'dma.bin').read_bytes()
+code=assemble(out)
 assert len(code)<0x800
-start=offset(0xe009b000)
+start=offset(LOAD_VA)
 assert not any(b[start:start+0xc00])
 b[start:start+len(code)]=code
 off=offset(0xe006cf68)
 assert b[off:off+4] == bytes.fromhex('fc20c01c')
-b[off:off+4]=struct.pack('>I',0x48000000|(((0xe009b000-0xe006cf68)//2)&0xffffff))
+b[off:off+4]=struct.pack('>I',0x48000000|(((LOAD_VA-0xe006cf68)//2)&0xffffff))
 if pool:
     # Keep normal radio boot, but use the stock mode-2 pool partition path:
     # layout(PLE=1,PSE=2,ICAP=0), ICAP=256 banks, native profile 5.

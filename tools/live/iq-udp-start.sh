@@ -1,14 +1,14 @@
 #!/bin/sh
 # Router-side controller. UDP destination must be the directly connected host.
 # Usage: iq-udp-start.sh IFACE SRC_IP DST_IP DST_MAC PORT PACKETS [BW=0] [FREQ] [FMT] [BAND=0]
-#   FREQ  RF centre in Hz (default 2437000000); FMT iqd1|vrt8|vrt16 (default iqd1).
+#   FREQ  RF centre in Hz (default 2437000000); FMT iqd1|vrt8|vrt14|vrt16 (default iqd1).
 set -eu
 [ "$#" -ge 6 ] || { echo "usage: $0 IFACE SRC_IP DST_IP DST_MAC PORT PACKETS [BW=0] [FREQ] [FMT] [BAND=0]" >&2; exit 2; }
 iface=$1 src=$2 dst=$3 mac=$4 port=$5 packets=$6 bw=${7:-0} freq=${8:-2437000000} fmt=${9:-iqd1} band=${10:-0}
 case "$band" in 0|1) ;; *) echo "BAND must be 0 (2.4 GHz) or 1 (5 GHz)" >&2; exit 2;; esac
 # Rates require the explicit path0 packing below; stale packing changes buffer interpretation.
 case "$bw" in 0) rate=40000000;; 1) rate=80000000;; *) exit 2;; esac
-case "$fmt" in iqd1|vrt8|vrt16) ;; *) echo "bad FMT: $fmt" >&2; exit 2;; esac
+case "$fmt" in iqd1|vrt8|vrt14|vrt16) ;; *) echo "bad FMT: $fmt" >&2; exit 2;; esac
 [ "$rate:$fmt" != '80000000:vrt16' ] || { echo '80 MSps in int16 I/Q requires 2.56 Gb/s before overhead; use vrt8' >&2; exit 2; }
 # Refuse metadata that disagrees with the tuned, verified radio profile.
 profile=$(/root/iq-radio.sh --profile) || { echo 'Cannot verify active radio profile' >&2; exit 1; }

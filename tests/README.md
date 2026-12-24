@@ -6,10 +6,16 @@ Host-side tests that run without the board.
 | --- | --- |
 | `test_vita49.py` | builds the VITA 49 emitter (`host/stream/iq-vita49.c`), sends a known IQ pattern as VRT over loopback, and verifies what a receiver decodes: the IF-Context fields (centre frequency, sample rate, data format) and a value-exact sample round-trip, for both Ci8 and Ci16, with a contiguous packet sequence. |
 
+| `test_iq_fragment_conversion.py` | runs the driver's own sample conversion (`vrt8`, `vrt14`, `vrt16`, both native strides, every fragment split) and checks the packed output with the host parser. AArch64 only. |
+| `test_driver_patch.py` | the files `complete-local.patch` creates match their copies in `kernel/mt7915-icap/`. |
+| `test_format_lists.py` | the start script and control daemon accept exactly the driver's formats. |
+
 ## Run
 
 ```sh
 python3 tests/test_vita49.py        # prints PASS, exits 0 on success
+# on a non-AArch64 host (needs qemu-user binfmt):
+CC="aarch64-linux-gnu-gcc -static" python3 tests/test_iq_fragment_conversion.py
 ```
 
 Needs a C compiler (for the emitter) and Python 3. More coverage — the bridge's

@@ -39,8 +39,8 @@ IF-Context packet. Ci16 carries the full 14-bit capture resolution left-justifie
 into int16; the packed 14-bit profile carries the same samples with no padding —
 28 bits per complex sample, I then Q, each MSB-first — which is lossless and about
 12 % smaller than Ci16 (the headroom that lets a higher rate fit the link). The
-bridges decode all three; the packer that emits the 14-bit profile on the board
-is a separate, still-unbuilt producer change. This project's packed14 subset
+bridges decode all three, and the board's exporter sends it as `vrt14`. This
+project's packed14 subset
 requires eight-sample groups (payload length a multiple of28bytes), with no tail
 padding. It does not carry a pad-bit count. Arbitrarily padding a seven-sample
 payload would be indistinguishable from an eight-sample payload; senders must

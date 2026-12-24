@@ -1,16 +1,25 @@
 #!/usr/bin/env python3
-"""Exercise the actual driver conversion helper across arbitrary skb boundaries."""
+"""Exercise the actual driver conversion helpers: every wire format, both native
+strides, arbitrary skb boundaries, and the format word the host parser reads.
+
+The packed 14-bit path is AArch64 assembly, so this needs an AArch64 compiler and
+machine. Elsewhere: CC="aarch64-linux-gnu-gcc -static" with qemu-user binfmt.
+"""
 from pathlib import Path
-import subprocess, tempfile
+import os, shlex, subprocess, tempfile
 root=Path(__file__).resolve().parents[1]
 s=(root/'kernel/mt7915-icap/udp-export.inc').read_text()
-s=s[s.index('static int mt7915_iq_convert'):s.index('static int mt7915_iq_worker')]
+s=s[s.index('static u32 mt7915_iq_format_word'):s.index('static int mt7915_iq_worker')]
+# The helpers under test, without the context sender that sits between them.
+s=(s[:s.index('/* VITA 49 IF-Context')] + s[s.index('/* Packed14 conversion'):])
 prefix=r'''
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <errno.h>
+#include "vrt-parse.h"
+#include "vrt14-pack.h"
 typedef uint8_t u8; typedef uint32_t u32; typedef uint64_t u64;
 #define min(a,b) ((a)<(b)?(a):(b))
 struct sk_buff { u8 data[8240]; };
@@ -28,32 +37,66 @@ static void put_unaligned_be32(u32 v,void *p) {v=__builtin_bswap32(v);memcpy(p,&
 static void put_unaligned_be64(u64 v,void *p) {v=__builtin_bswap64(v);memcpy(p,&v,8);}
 '''
 suffix=r'''
+/* Independent bit-at-a-time reference for the packed profile: MSB first. */
+static void put14(u8 *buf, size_t bitpos, u32 v) {
+ for(int b=13;b>=0;b--,bitpos++) if((v>>b)&1) buf[bitpos>>3]|=0x80>>(bitpos&7);
+}
+#define MT7915_SEXT14(v) ((int)(((v)&0x3fff)^0x2000)-0x2000)
+static const int formats[]={8,14,16};
+static unsigned packet_samples(int bits) { return bits==16?360u:bits==14?416u:720u; }
+
+/* The context's format word must be accepted by the host parser as this format. */
+static int check_format_word(int bits) {
+ u8 ctx[36]={0}; struct vrt_state st={0}; struct vrt_packet pkt;
+ put_unaligned_be32((4u<<28)|9,ctx); put_unaligned_be32(1,ctx+4);
+ put_unaligned_be32((1u<<27)|(1u<<21)|(1u<<15),ctx+8);
+ put_unaligned_be64((u64)40000000<<20,ctx+20);
+ put_unaligned_be32(mt7915_iq_format_word(bits),ctx+28);
+ return vrt_parse(ctx,sizeof(ctx),&st,&pkt)==1 && st.bits==(unsigned)bits && st.packed==(bits==14);
+}
 int main(void) {
  struct sk_buff skb; struct skb_seq_state st={.skb=&skb};
- u8 out[8192], expected[8192];
- for(unsigned i=0;i<sizeof(skb.data);i++) skb.data[i]=rand();
- for(unsigned stride=4;stride<=8;stride+=4)
- for(int bits=8;bits<=16;bits+=8) {
-  unsigned bps=bits/4;
-  for(unsigned i=0;i<8192/stride;i++) {
-   u32 v=get_unaligned_le32(skb.data+44+i*stride);
-   if(bits==8) {expected[i*2]=v>>22;expected[i*2+1]=v>>6;}
-   else put_unaligned_be32((v<<2)&0xfffcfffc,expected+i*4);
-  }
-  for(st.split=1;st.split<3000;st.split++) {
-   memset(out,0,sizeof(out));
-   for(unsigned i=0;i<8192/stride;) {
-    unsigned n=min(bits==16?360u:720u,8192/stride-i);
-    if(mt7915_iq_convert(&skb,&st,i*stride,n,out+i*bps,bits,stride)) return 1;
-    i+=n;
+ static u8 out[8192+64], expected[8192+64];
+ for(unsigned i=0;i<sizeof(skb.data);i++) skb.data[i]=rand(); /* spare bits too */
+ for(unsigned f=0;f<3;f++) {
+  int bits=formats[f];
+  if(!check_format_word(bits)) {fprintf(stderr,"parser rejects format word for %d bits\n",bits);return 3;}
+  for(unsigned stride=4;stride<=8;stride+=4) {
+   unsigned total=8192/stride, bytes=total*bits/4;
+   memset(expected,0,sizeof(expected));
+   for(unsigned i=0;i<total;i++) {
+    u32 v=get_unaligned_le32(skb.data+44+i*stride);
+    if(bits==8) {expected[i*2]=v>>22;expected[i*2+1]=v>>6;}
+    else if(bits==16) put_unaligned_be32((v<<2)&0xfffcfffc,expected+i*4);
+    else {put14(expected,i*28,(v>>16)&0x3fff);put14(expected,i*28+14,v&0x3fff);}
    }
-   if(memcmp(out,expected,8192/stride*bps)) {fprintf(stderr,"bad split %u bits %d\n",st.split,bits);return 2;}
+   for(st.split=1;st.split<3000;st.split++) {
+    memset(out,0xa5,sizeof(out));
+    for(unsigned i=0;i<total;) {
+     unsigned n=min(packet_samples(bits),total-i);
+     if(mt7915_iq_convert(&skb,&st,i*stride,n,out+i*bits/4,bits,stride)) return 1;
+     i+=n;
+    }
+    if(memcmp(out,expected,bytes)) {fprintf(stderr,"bad split %u bits %d stride %u\n",st.split,bits,stride);return 2;}
+    /* The host parser's own field reader must recover every I and Q. */
+    if(bits==14) for(unsigned i=0;i<total;i++) {
+     u32 v=get_unaligned_le32(skb.data+44+i*stride);
+     if(vrt_get14(out,(size_t)i*28)!=MT7915_SEXT14(v>>16) ||
+        vrt_get14(out,(size_t)i*28+14)!=MT7915_SEXT14(v)) {fprintf(stderr,"parser misreads sample %u\n",i);return 5;}
+    }
+    /* Conversion may scribble only the documented tail slack. */
+    for(unsigned i=bytes+MT7915_IQ_PACK14_SLACK;i<sizeof(out);i++)
+     if(out[i]!=0xa5) {fprintf(stderr,"overrun at +%u bits %d\n",i-bytes,bits);return 4;}
+   }
   }
  }
- puts("fragment conversion: both formats and strides, 2999 fragment sizes each passed");
+ puts("fragment conversion: three formats, both strides, 2999 fragment sizes each passed");
 }
 '''
 with tempfile.TemporaryDirectory() as td:
     p=Path(td); (p/'test.c').write_text(prefix+s+suffix)
-    subprocess.run(['cc','-O1','-g','-fsanitize=address,undefined',str(p/'test.c'),'-o',str(p/'test')],check=True)
+    cc=shlex.split(os.environ.get('CC','cc'))
+    subprocess.run([*cc,'-O2','-g','-Wall','-Werror','-fsanitize=address,undefined',
+                    '-I',str(root/'host/stream'),'-I',str(root/'kernel/mt7915-icap'),
+                    str(p/'test.c'),'-o',str(p/'test')],check=True)
     subprocess.run([str(p/'test')],check=True)

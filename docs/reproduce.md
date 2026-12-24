@@ -81,7 +81,7 @@ After changing `window_dma.S`, also regenerate the pre-assembled copy that
 `apply-producer.py` installs, and commit it with the source:
 
 ```sh
-python3 firmware/streaming/assemble.py               # writes producer.bin
+python3 firmware/streaming/build.py --producer       # writes producer.bin
 ```
 
 See [../firmware/streaming/README.md](../firmware/streaming/README.md).

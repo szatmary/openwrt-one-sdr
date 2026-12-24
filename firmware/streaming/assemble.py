@@ -1,15 +1,19 @@
 # SPDX-License-Identifier: MIT
 """Assemble window_dma.S into the raw bytes that go into the firmware.
 
+Run as a script to write them to producer.bin, which apply-producer.py installs
+on machines without a toolchain. Run it after any change to window_dma.S.
+
 Needs the nds32 binutils in tools/ (nds32-as, nds32-ld, nds32-objcopy and
 ldscripts/); see docs/reproduce.md.
 """
 from pathlib import Path
-import subprocess
+import subprocess, sys, tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS = ['nds32-as', 'nds32-ld', 'nds32-objcopy']
 LOAD_VA = 0xe009b000
+PRODUCER = Path(__file__).resolve().parent/'producer.bin'
 
 
 def missing_tools():
@@ -27,3 +31,16 @@ def assemble(out):
         '--defsym=reclaim=0x0081b5b2', '-e', 'command', '-o', out/'dma.elf', out/'dma.o')
     run('objcopy', '-O', 'binary', out/'dma.elf', out/'dma.bin')
     return (out/'dma.bin').read_bytes()
+
+
+def main():
+    if missing_tools():
+        sys.exit(f'missing in tools/: {", ".join(missing_tools())} (docs/reproduce.md)')
+    with tempfile.TemporaryDirectory() as tmp:
+        code = assemble(Path(tmp))
+    PRODUCER.write_bytes(code)
+    print(f'wrote {PRODUCER.relative_to(ROOT)} ({len(code)} bytes)')
+
+
+if __name__ == '__main__':
+    main()

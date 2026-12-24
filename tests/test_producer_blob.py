@@ -1,22 +1,29 @@
 #!/usr/bin/env python3
-"""apply-producer.py carries window_dma.S pre-assembled, for users without a
-toolchain. Those bytes must be what the source assembles to."""
+"""producer.bin is window_dma.S pre-assembled, for users without a toolchain.
+It must match the source and travel with apply-producer.py into a release."""
 from pathlib import Path
-import runpy, sys, tempfile, unittest
+import re, runpy, shutil, sys, tempfile, unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT/'firmware/streaming'), str(ROOT/'tools')]
-from assemble import assemble, missing_tools
+from assemble import PRODUCER, assemble, missing_tools
 
 
 class Blob(unittest.TestCase):
     @unittest.skipIf(missing_tools(), f'needs tools/{", tools/".join(missing_tools())}')
-    def test_embedded_producer_matches_the_source(self):
-        embedded = runpy.run_path(str(ROOT/'firmware/streaming/apply-producer.py'))['CODE']
+    def test_producer_bin_matches_the_source(self):
         with tempfile.TemporaryDirectory() as tmp:
             built = assemble(Path(tmp))
-        self.assertEqual(built.hex(), embedded.hex(),
-                         f'source assembles to {len(built)} bytes, embedded copy has {len(embedded)}')
+        self.assertEqual(built.hex(), PRODUCER.read_bytes().hex(),
+                         'stale producer.bin: run firmware/streaming/assemble.py')
+
+    def test_patcher_loads_from_the_release_bundle_layout(self):
+        pack = (ROOT/'release/pack.sh').read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            for source, name in re.findall(r'^cp "\$ROOT/(\S+)"\s+"\$BUNDLE/([^/"]+)"$', pack, re.M):
+                shutil.copy(ROOT/source, Path(tmp)/name)
+            code = runpy.run_path(str(Path(tmp)/'apply-producer.py'))['CODE']
+        self.assertEqual(code, PRODUCER.read_bytes())
 
 
 if __name__ == '__main__':

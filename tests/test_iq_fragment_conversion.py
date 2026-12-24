@@ -29,7 +29,8 @@ static unsigned skb_seq_read(unsigned off, const u8 **p, struct skb_seq_state *s
     return min(8192-off, st->split-off%st->split);
 }
 static int skb_copy_bits(struct sk_buff *s,unsigned off,void *p,unsigned n) {
-    if(off+n>sizeof(s->data)) return -1; memcpy(p,s->data+off,n); return 0;
+    if(off+n>sizeof(s->data)) return -1;
+    memcpy(p,s->data+off,n); return 0;
 }
 static u32 get_unaligned_le32(const void *p) { u32 n;memcpy(&n,p,4);return n; }
 static void put_unaligned_le32(u32 v,void *p) {memcpy(p,&v,4);}

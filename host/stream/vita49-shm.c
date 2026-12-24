@@ -3,8 +3,8 @@
  *
  * vita49-shm — receive a VITA 49 (VRT) IQ stream over UDP and publish it into
  * a w1700k-stream shared-memory ring (host/stream/include/w1700k_stream.h), so
- * the w1700k-spectrum viewer renders it unmodified. Ci16 payload (14-bit left-
- * justified) is shifted back to the ring's native 14-bit scale; Ci8 is scaled up.
+ * the w1700k-spectrum viewer renders it unmodified. Every wire format reaches
+ * the ring in its native 14-bit scale (vrt_sample).
  *
  *   vita49-shm [--port 4991] [--stream /w1700k-stream] [--ring 2048]
  */
@@ -121,23 +121,12 @@ int main(int argc, char **argv)
             }
             last_data = t_ns;
             const uint8_t *p = pkt.samples;
-            unsigned bits = parser.bits;
-            unsigned packed = parser.packed;   /* 14-bit link-efficient */
 			datagrams++;
 			STORE(&h->last_any_ns, t_ns);
 			unsigned nsamp = pkt.count;  /* complex samples */
 			for (unsigned k = 0; k < nsamp; k++) {
-				int16_t I, Q;
-				if (packed) {
-					I = (int16_t)vrt_get14(p, (size_t)k*28);
-					Q = (int16_t)vrt_get14(p, (size_t)k*28 + 14);
-				} else if (bits == 16) {
-					I = (int16_t)((p[k*4]   << 8) | p[k*4+1]) >> 2;   /* 14-bit scale */
-					Q = (int16_t)((p[k*4+2] << 8) | p[k*4+3]) >> 2;
-				} else {
-					I = (int8_t)p[k*2] * 64;             /* CI8 -> 14-bit */
-					Q = (int8_t)p[k*2+1] * 64;
-				}
+				int I, Q;
+				vrt_sample(&parser, p, k, &I, &Q);
 				slicebuf[fill*2] = I; slicebuf[fill*2+1] = Q;
 				if (++fill == W1700K_STREAM_SLICE) {
 					STORE(&w1700k_stream_tags(h)[index & (ring - 1)], 0);

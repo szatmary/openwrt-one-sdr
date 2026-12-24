@@ -6,7 +6,7 @@ engine and stream the samples out as VITA 49 over UDP.
 | File | Role |
 | --- | --- |
 | `complete-local.patch` | the driver changes as a single patch against pristine mt76 `c246fa545119abe5097682316700f13c91399042`: the debugfs ICAP capture knobs, the relay/event plumbing, the VITA 49 UDP exporter, and the experimental BSS gate |
-| `udp-export.inc`, `vrt14-pack.h` and the other `.inc` files | readable copies of the files the patch creates; the patch is what gets built |
+| `udp-export.inc`, `vrt-pack.h` and the other `.inc` files | readable copies of the files the patch creates; the patch is what gets built |
 | `rebuild.py` | re-run the cached compile/link commands in a prepared OpenWrt build tree, recompiling every object before linking |
 | `sdrdriverguard` | boot guard that restores the stock module if a trial driver fails to come up |
 

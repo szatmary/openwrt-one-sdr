@@ -398,7 +398,7 @@
 +};
 --- /dev/null
 +++ b/mt7915/udp-export.inc
-@@ -0,0 +1,436 @@
+@@ -0,0 +1,441 @@
 +/* SPDX-License-Identifier: ISC
 + * MT7981 IQ export: consume native DMA skbs before relay linearization/copying.
 + * A bounded skb queue feeds an Ethernet worker. Each worker reads every
@@ -412,11 +412,13 @@
 + *                     bits; a periodic IF-Context packet announces RF
 + *                     frequency, sample rate and data format.
 + *   vrt14           - as vrt16, but the 14 bits packed back to back (28 bits
-+ *                     per complex sample, link-efficient); see vrt14-pack.h.
++ *                     per complex sample, link-efficient); see vrt-pack.h.
++ *   vrt10           - as vrt14, with the top 10 bits of I and Q (20 bits per
++ *                     complex sample), which fits 40 Msps into 1 GbE.
 + * Optional ninth config token: native word stride in bytes (4 default or 8).
 + * A native sample word packs signed 14-bit I in bits [29:16] and 14-bit Q in
 + * bits [13:0]. CI8 keeps the top 8 bits of each; Ci16 left-justifies the 14;
-+ * packed14 sends them as they are.
++ * packed14 sends them as they are and packed10 keeps the top 10 of each.
 + * IQD1 header (32 bytes, little endian): magic, run, sequence, offset(u16),
 + * samples(u16), nominal rate, format(u16)=1(CI8), flags(u16), source, reserved.
 + */
@@ -429,7 +431,7 @@
 +#include <linux/wait.h>
 +#include <net/ip.h>
 +#include <net/net_namespace.h>
-+#include "vrt14-pack.h"
++#include "vrt-pack.h"
 +
 +struct mt7915_iq_export {
 +	struct net_device *netdev;
@@ -450,9 +452,10 @@
 +#define IQ_FMT_VRT8  1
 +#define IQ_FMT_VRT16 2
 +#define IQ_FMT_VRT14 3
++#define IQ_FMT_VRT10 4
 +/* Wire formats by IQ_FMT_*: debugfs token, bits per I or Q, header bytes and
 + * samples per datagram. Each VRT chunk fills a 1500-byte MTU as far as its
-+ * format allows; packed14 also needs groups of eight samples. */
++ * format allows; packed formats also need groups of eight samples. */
 +static const struct mt7915_iq_format {
 +	const char *name;
 +	u8 bits, header;
@@ -462,6 +465,7 @@
 +	[IQ_FMT_VRT8]  = { "vrt8",   8,  8, 720 },
 +	[IQ_FMT_VRT16] = { "vrt16", 16,  8, 360 },
 +	[IQ_FMT_VRT14] = { "vrt14", 14,  8, 416 },
++	[IQ_FMT_VRT10] = { "vrt10", 10,  8, 584 },
 +};
 +static DEFINE_MUTEX(mt7915_iq_config_lock);
 +
@@ -474,7 +478,7 @@
 +	struct iphdr *ip;
 +	struct udphdr *udp;
 +	struct sk_buff *out = alloc_skb(LL_RESERVED_SPACE(x->netdev) + 6 + size +
-+					 MT7915_IQ_PACK14_SLACK, GFP_KERNEL);
++					 MT7915_IQ_PACK_SLACK, GFP_KERNEL);
 +
 +	if (!out)
 +		return NULL;
@@ -526,10 +530,10 @@
 +
 +/* VITA 49 data packet payload format, first word: complex signed fixed-point,
 + * item and packing field width (both minus one; omitting the packing width
-+ * falsely declares 1 bit), and link-efficient packing for the 14-bit profile. */
++ * falsely declares 1 bit), and link-efficient packing for widths that are not whole bytes. */
 +static u32 mt7915_iq_format_word(int bits)
 +{
-+	u32 packing = bits == 14 ? 1u << 31 : 0;
++	u32 packing = bits % 8 ? 1u << 31 : 0;
 +
 +	return packing | (1u << 29) | (((u32)bits - 1u) << 6) | ((u32)bits - 1u);
 +}
@@ -552,12 +556,13 @@
 +	mt7915_iq_xmit(x, cx);
 +}
 +
-+/* Packed14 conversion of `count` samples, a multiple of eight. The packer works
++/* Packed conversion (10 or 14 bits) of `count` samples, a multiple of eight. The packer works
 + * on eight contiguous samples at a time; a group split between fragments is
 + * gathered first. */
-+static int mt7915_iq_convert14(struct sk_buff *in, struct skb_seq_state *st,
-+			       unsigned offset, unsigned count, u8 *dst,
-+			       unsigned stride)
++static int mt7915_iq_convert_packed(struct sk_buff *in,
++				    struct skb_seq_state *st, unsigned offset,
++				    unsigned count, u8 *dst, int bits,
++				    unsigned stride)
 +{
 +	while (count) {
 +		const u8 *src;
@@ -571,8 +576,8 @@
 +			src = split;
 +			groups = 1;
 +		}
-+		mt7915_iq_pack14(dst, src, groups, stride);
-+		dst += groups * 28;
++		mt7915_iq_pack(dst, src, groups, stride, bits);
++		dst += groups * 2 * bits;
 +		offset += groups * 8 * stride;
 +		count -= groups * 8;
 +	}
@@ -586,8 +591,8 @@
 +static int mt7915_iq_convert(struct sk_buff *in, struct skb_seq_state *st,
 +                            unsigned offset, unsigned count, u8 *dst, int bits, unsigned stride)
 +{
-+    if (bits == 14)
-+        return mt7915_iq_convert14(in, st, offset, count, dst, stride);
++    if (bits % 8)
++        return mt7915_iq_convert_packed(in, st, offset, count, dst, bits, stride);
 +    while (count) {
 +        const u8 *src;
 +        unsigned available = skb_seq_read(offset, &src, st);
@@ -836,69 +841,67 @@
 +	.write=mt7915_iq_config_write,.llseek=default_llseek,
 +};
 --- /dev/null
-+++ b/mt7915/vrt14-pack.h
-@@ -0,0 +1,96 @@
++++ b/mt7915/vrt-pack.h
+@@ -0,0 +1,120 @@
 +/* SPDX-License-Identifier: ISC
-+ * Pack native MT7981 sample words into the VITA 49 link-efficient 14-bit
-+ * profile: per complex sample 28 bits, I then Q, MSB first, no padding.
++ * Pack native MT7981 sample words into the VITA 49 link-efficient profiles:
++ * per complex sample I then Q, MSB first, no padding, 14 or 10 bits each.
++ * The 10-bit profile keeps the top 10 of the 14 captured bits.
 + *
 + * A native word is little-endian with I in [29:16] and Q in [13:0]. Two packed
-+ * samples are 56 bits, exactly 7 bytes, so no bit position carries from one
-+ * pair to the next. With the pair in one register, s0 low and s1 high:
++ * samples are a whole number of bytes (7 or 5), so no bit position carries from
++ * one pair to the next. With the pair in one register, s0 low and s1 high:
 + *
-+ *   and, and, orr lsr #2   each half -> 28-bit sample I:Q in its bits [27:0]
-+ *   lsr #24, orr lsl #36   s0 in [63:36], s1 in [35:8]
-+ *   rev, str               8 bytes in wire order; the next pair starts 7 on
++ *   and, and, orr         each half -> one sample with I and Q adjacent
++ *   lsr, orr lsl          s0 at the top of the register, s1 right below it
++ *   rev, str              8 bytes in wire order; the next pair starts 7 or 5 on
 + *
-+ * Bits below [8] hold leftovers that the next store overwrites.
++ * Bits below the pair hold leftovers that the next store overwrites.
++ *
++ *            sample within its half   pair within the register
++ *   14 bits  [27:0]                   s0 [63:36], s1 [35:8]
++ *   10 bits  [29:10]                  s0 [63:44], s1 [43:24]
 + *
 + * Integer registers only, scheduled for the in-order Cortex-A53. NEON needs
 + * fewer instructions but about twice the cycles there.
 + */
-+#ifndef MT7915_VRT14_PACK_H
-+#define MT7915_VRT14_PACK_H
++#ifndef MT7915_VRT_PACK_H
++#define MT7915_VRT_PACK_H
 +
 +#ifndef __aarch64__
-+#error "the packed 14-bit exporter is AArch64 only"
++#error "the packed exporter is AArch64 only"
 +#endif
 +
-+/* Bytes the packer may write past its 28 * groups of output. */
-+#define MT7915_IQ_PACK14_SLACK 1
++/* Bytes the packer may write past its 2 * bits * groups of output. */
++#define MT7915_IQ_PACK_SLACK 3
 +
 +/* Apply one instruction to all four pairs, so none waits on its own result. */
 +#define MT7915_IQ_X4(insn) insn("0") insn("1") insn("2") insn("3")
-+#define MT7915_IQ_KEEP_I(n) "and	%[t" n "], %[p" n "], #0x3fff00003fff0000\n"
-+#define MT7915_IQ_KEEP_Q(n) "and	%[p" n "], %[p" n "], #0x00003fff00003fff\n"
-+#define MT7915_IQ_JOIN(n)   "orr	%[p" n "], %[p" n "], %[t" n "], lsr #2\n"
-+#define MT7915_IQ_LOW(n)    "lsr	%[t" n "], %[p" n "], #24\n"
-+#define MT7915_IQ_HIGH(n)   "orr	%[t" n "], %[t" n "], %[p" n "], lsl #36\n"
 +#define MT7915_IQ_SWAP(n)   "rev	%[t" n "], %[t" n "]\n"
 +
-+/* Load four pairs into p0..p3 with `load`, then store their 28 bytes. */
-+#define MT7915_IQ_PACK14_LOOP(load)					\
-+	asm volatile(							\
-+		"1:\n"							\
-+		load							\
-+		MT7915_IQ_X4(MT7915_IQ_KEEP_I)				\
-+		MT7915_IQ_X4(MT7915_IQ_KEEP_Q)				\
-+		MT7915_IQ_X4(MT7915_IQ_JOIN)				\
-+		MT7915_IQ_X4(MT7915_IQ_LOW)				\
-+		MT7915_IQ_X4(MT7915_IQ_HIGH)				\
-+		MT7915_IQ_X4(MT7915_IQ_SWAP)				\
-+		"str	%[t0], [%[dst]]\n"				\
-+		"stur	%[t1], [%[dst], #7]\n"				\
-+		"stur	%[t2], [%[dst], #14]\n"				\
-+		"stur	%[t3], [%[dst], #21]\n"				\
-+		"add	%[dst], %[dst], #28\n"				\
-+		"subs	%[groups], %[groups], #1\n"			\
-+		"b.ne	1b\n"						\
-+		: [dst] "+r" (dst), [src] "+r" (src),			\
-+		  [groups] "+r" (groups),				\
-+		  [p0] "=&r" (p0), [p1] "=&r" (p1),			\
-+		  [p2] "=&r" (p2), [p3] "=&r" (p3),			\
-+		  [t0] "=&r" (t0), [t1] "=&r" (t1),			\
-+		  [t2] "=&r" (t2), [t3] "=&r" (t3)			\
-+		: : "cc", "memory")
++#define MT7915_IQ14_KEEP_I(n) "and	%[t" n "], %[p" n "], #0x3fff00003fff0000\n"
++#define MT7915_IQ14_KEEP_Q(n) "and	%[p" n "], %[p" n "], #0x00003fff00003fff\n"
++#define MT7915_IQ14_JOIN(n)   "orr	%[p" n "], %[p" n "], %[t" n "], lsr #2\n"
++#define MT7915_IQ14_LOW(n)    "lsr	%[t" n "], %[p" n "], #24\n"
++#define MT7915_IQ14_HIGH(n)   "orr	%[t" n "], %[t" n "], %[p" n "], lsl #36\n"
++#define MT7915_IQ14_STORE						\
++	"str	%[t0], [%[dst]]\n"					\
++	"stur	%[t1], [%[dst], #7]\n"					\
++	"stur	%[t2], [%[dst], #14]\n"					\
++	"stur	%[t3], [%[dst], #21]\n"					\
++	"add	%[dst], %[dst], #28\n"
++
++#define MT7915_IQ10_KEEP_I(n) "and	%[t" n "], %[p" n "], #0x3ff000003ff00000\n"
++#define MT7915_IQ10_KEEP_Q(n) "and	%[p" n "], %[p" n "], #0x00003ff000003ff0\n"
++#define MT7915_IQ10_JOIN(n)   "orr	%[p" n "], %[t" n "], %[p" n "], lsl #6\n"
++#define MT7915_IQ10_LOW(n)    "lsr	%[t" n "], %[p" n "], #18\n"
++#define MT7915_IQ10_HIGH(n)   "orr	%[t" n "], %[t" n "], %[p" n "], lsl #34\n"
++#define MT7915_IQ10_STORE						\
++	"str	%[t0], [%[dst]]\n"					\
++	"stur	%[t1], [%[dst], #5]\n"					\
++	"stur	%[t2], [%[dst], #10]\n"					\
++	"stur	%[t3], [%[dst], #15]\n"					\
++	"add	%[dst], %[dst], #20\n"
 +
 +/* Adjacent words are a pair as they stand. */
 +#define MT7915_IQ_LOAD_STRIDE4						\
@@ -917,20 +920,46 @@
 +	MT7915_IQ_X4(MT7915_IQ_INSERT)
 +#define MT7915_IQ_INSERT(n) "bfi	%[p" n "], %[t" n "], #32, #32\n"
 +
++/* `groups` times: load four pairs with `load`, pack them as `w` bits, store. */
++#define MT7915_IQ_PACK_LOOP(load, w)					\
++	asm volatile(							\
++		"1:\n"							\
++		load							\
++		MT7915_IQ_X4(MT7915_IQ##w##_KEEP_I)			\
++		MT7915_IQ_X4(MT7915_IQ##w##_KEEP_Q)			\
++		MT7915_IQ_X4(MT7915_IQ##w##_JOIN)			\
++		MT7915_IQ_X4(MT7915_IQ##w##_LOW)			\
++		MT7915_IQ_X4(MT7915_IQ##w##_HIGH)			\
++		MT7915_IQ_X4(MT7915_IQ_SWAP)				\
++		MT7915_IQ##w##_STORE					\
++		"subs	%[groups], %[groups], #1\n"			\
++		"b.ne	1b\n"						\
++		: [dst] "+r" (dst), [src] "+r" (src),			\
++		  [groups] "+r" (groups),				\
++		  [p0] "=&r" (p0), [p1] "=&r" (p1),			\
++		  [p2] "=&r" (p2), [p3] "=&r" (p3),			\
++		  [t0] "=&r" (t0), [t1] "=&r" (t1),			\
++		  [t2] "=&r" (t2), [t3] "=&r" (t3)			\
++		: : "cc", "memory")
++
 +/*
 + * Pack 8 * groups samples (groups >= 1) found every `stride` bytes (4 or 8)
-+ * from src. Reads 8 * stride * groups bytes.
++ * from src, as `bits` (10 or 14) per I and Q. Reads 8 * stride * groups bytes.
 + */
-+static inline void mt7915_iq_pack14(unsigned char *dst,
-+				    const unsigned char *src,
-+				    unsigned long groups, unsigned int stride)
++static inline void mt7915_iq_pack(unsigned char *dst, const unsigned char *src,
++				  unsigned long groups, unsigned int stride,
++				  int bits)
 +{
 +	unsigned long long p0, p1, p2, p3, t0, t1, t2, t3;
 +
-+	if (stride == 4)
-+		MT7915_IQ_PACK14_LOOP(MT7915_IQ_LOAD_STRIDE4);
++	if (bits == 14 && stride == 4)
++		MT7915_IQ_PACK_LOOP(MT7915_IQ_LOAD_STRIDE4, 14);
++	else if (bits == 14)
++		MT7915_IQ_PACK_LOOP(MT7915_IQ_LOAD_STRIDE8, 14);
++	else if (stride == 4)
++		MT7915_IQ_PACK_LOOP(MT7915_IQ_LOAD_STRIDE4, 10);
 +	else
-+		MT7915_IQ_PACK14_LOOP(MT7915_IQ_LOAD_STRIDE8);
++		MT7915_IQ_PACK_LOOP(MT7915_IQ_LOAD_STRIDE8, 10);
 +}
 +
 +#endif

@@ -11,11 +11,13 @@
  *                     bits; a periodic IF-Context packet announces RF
  *                     frequency, sample rate and data format.
  *   vrt14           - as vrt16, but the 14 bits packed back to back (28 bits
- *                     per complex sample, link-efficient); see vrt14-pack.h.
+ *                     per complex sample, link-efficient); see vrt-pack.h.
+ *   vrt10           - as vrt14, with the top 10 bits of I and Q (20 bits per
+ *                     complex sample), which fits 40 Msps into 1 GbE.
  * Optional ninth config token: native word stride in bytes (4 default or 8).
  * A native sample word packs signed 14-bit I in bits [29:16] and 14-bit Q in
  * bits [13:0]. CI8 keeps the top 8 bits of each; Ci16 left-justifies the 14;
- * packed14 sends them as they are.
+ * packed14 sends them as they are and packed10 keeps the top 10 of each.
  * IQD1 header (32 bytes, little endian): magic, run, sequence, offset(u16),
  * samples(u16), nominal rate, format(u16)=1(CI8), flags(u16), source, reserved.
  */
@@ -28,7 +30,7 @@
 #include <linux/wait.h>
 #include <net/ip.h>
 #include <net/net_namespace.h>
-#include "vrt14-pack.h"
+#include "vrt-pack.h"
 
 struct mt7915_iq_export {
 	struct net_device *netdev;
@@ -49,9 +51,10 @@ struct mt7915_iq_export {
 #define IQ_FMT_VRT8  1
 #define IQ_FMT_VRT16 2
 #define IQ_FMT_VRT14 3
+#define IQ_FMT_VRT10 4
 /* Wire formats by IQ_FMT_*: debugfs token, bits per I or Q, header bytes and
  * samples per datagram. Each VRT chunk fills a 1500-byte MTU as far as its
- * format allows; packed14 also needs groups of eight samples. */
+ * format allows; packed formats also need groups of eight samples. */
 static const struct mt7915_iq_format {
 	const char *name;
 	u8 bits, header;
@@ -61,6 +64,7 @@ static const struct mt7915_iq_format {
 	[IQ_FMT_VRT8]  = { "vrt8",   8,  8, 720 },
 	[IQ_FMT_VRT16] = { "vrt16", 16,  8, 360 },
 	[IQ_FMT_VRT14] = { "vrt14", 14,  8, 416 },
+	[IQ_FMT_VRT10] = { "vrt10", 10,  8, 584 },
 };
 static DEFINE_MUTEX(mt7915_iq_config_lock);
 
@@ -73,7 +77,7 @@ static struct sk_buff *mt7915_iq_skb(struct mt7915_iq_export *x,
 	struct iphdr *ip;
 	struct udphdr *udp;
 	struct sk_buff *out = alloc_skb(LL_RESERVED_SPACE(x->netdev) + 6 + size +
-					 MT7915_IQ_PACK14_SLACK, GFP_KERNEL);
+					 MT7915_IQ_PACK_SLACK, GFP_KERNEL);
 
 	if (!out)
 		return NULL;
@@ -125,10 +129,10 @@ static void mt7915_iq_xmit(struct mt7915_iq_export *x, struct sk_buff *out)
 
 /* VITA 49 data packet payload format, first word: complex signed fixed-point,
  * item and packing field width (both minus one; omitting the packing width
- * falsely declares 1 bit), and link-efficient packing for the 14-bit profile. */
+ * falsely declares 1 bit), and link-efficient packing for widths that are not whole bytes. */
 static u32 mt7915_iq_format_word(int bits)
 {
-	u32 packing = bits == 14 ? 1u << 31 : 0;
+	u32 packing = bits % 8 ? 1u << 31 : 0;
 
 	return packing | (1u << 29) | (((u32)bits - 1u) << 6) | ((u32)bits - 1u);
 }
@@ -151,12 +155,13 @@ static void mt7915_iq_send_context(struct mt7915_iq_export *x, int bits, u16 ipi
 	mt7915_iq_xmit(x, cx);
 }
 
-/* Packed14 conversion of `count` samples, a multiple of eight. The packer works
+/* Packed conversion (10 or 14 bits) of `count` samples, a multiple of eight. The packer works
  * on eight contiguous samples at a time; a group split between fragments is
  * gathered first. */
-static int mt7915_iq_convert14(struct sk_buff *in, struct skb_seq_state *st,
-			       unsigned offset, unsigned count, u8 *dst,
-			       unsigned stride)
+static int mt7915_iq_convert_packed(struct sk_buff *in,
+				    struct skb_seq_state *st, unsigned offset,
+				    unsigned count, u8 *dst, int bits,
+				    unsigned stride)
 {
 	while (count) {
 		const u8 *src;
@@ -170,8 +175,8 @@ static int mt7915_iq_convert14(struct sk_buff *in, struct skb_seq_state *st,
 			src = split;
 			groups = 1;
 		}
-		mt7915_iq_pack14(dst, src, groups, stride);
-		dst += groups * 28;
+		mt7915_iq_pack(dst, src, groups, stride, bits);
+		dst += groups * 2 * bits;
 		offset += groups * 8 * stride;
 		count -= groups * 8;
 	}
@@ -185,8 +190,8 @@ static int mt7915_iq_convert14(struct sk_buff *in, struct skb_seq_state *st,
 static int mt7915_iq_convert(struct sk_buff *in, struct skb_seq_state *st,
                             unsigned offset, unsigned count, u8 *dst, int bits, unsigned stride)
 {
-    if (bits == 14)
-        return mt7915_iq_convert14(in, st, offset, count, dst, stride);
+    if (bits % 8)
+        return mt7915_iq_convert_packed(in, st, offset, count, dst, bits, stride);
     while (count) {
         const u8 *src;
         unsigned available = skb_seq_read(offset, &src, st);

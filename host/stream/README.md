@@ -31,7 +31,8 @@ produce:
 - **IF-Context** (packet type 0x4), sent first and periodically: a CIF0 word with
   RF reference frequency, sample rate (both 64-bit, Hz × 2^20) and data-packet
   payload format. Ci8 = complex / signed-int / 8-bit; Ci16 = 16-bit; packed 14-bit
-  = complex / signed-int / 14-bit, link-efficient (payload-format bit 31 set).
+  = complex / signed-int / 14-bit, link-efficient (payload-format bit 31 set);
+  packed 10-bit is the same with 10-bit items.
 - **Signal-Data** (packet type 0x1): a stream ID, then the interleaved IQ payload.
 
 A receiver auto-detects centre frequency, sample rate and format from the
@@ -39,9 +40,12 @@ IF-Context packet. Ci16 carries the full 14-bit capture resolution left-justifie
 into int16; the packed 14-bit profile carries the same samples with no padding —
 28 bits per complex sample, I then Q, each MSB-first — which is lossless and about
 12 % smaller than Ci16 (the headroom that lets a higher rate fit the link). The
-bridges decode all three, and the board's exporter sends it as `vrt14`. This
-project's packed14 subset
-requires eight-sample groups (payload length a multiple of28bytes), with no tail
+bridges decode all of them, and the board's exporter sends it as `vrt14`.
+`vrt10` packs the top 10 of the 14 bits the same way (20 bits per complex
+sample): about 846 Mbit/s on the wire at 40 Msps, within 1 GbE. This project's
+packed subset
+requires eight-sample groups (payload length a multiple of 28 bytes, or 20 for
+10-bit), with no tail
 padding. It does not carry a pad-bit count. Arbitrarily padding a seven-sample
 payload would be indistinguishable from an eight-sample payload; senders must
 not do that. This restriction is specific to this parser/profile, not a claim

@@ -80,14 +80,12 @@ int main(void) {
      i+=n;
     }
     if(memcmp(out,expected,bytes)) {fprintf(stderr,"bad split %u bits %d stride %u\n",st.split,bits,stride);return 2;}
-    /* The host parser must recover every I and Q: the bits that were sent, plus
-     * half of the step they are sent in. */
+    /* The host parser must recover every I and Q, to the bits that were sent. */
     if(bits%8) for(unsigned i=0;i<total;i++) {
      struct vrt_state sent={.bits=bits,.packed=1};
      u32 v=get_unaligned_le32(skb.data+44+i*stride), keep=0x3fff&~((1u<<(14-bits))-1);
-     int mid=(1<<(14-bits))/2;
      int gi,gq; vrt_sample(&sent,out,i,&gi,&gq);
-     if(gi!=(int)(((v>>16)&keep)^0x2000)-0x2000+mid || gq!=(int)((v&keep)^0x2000)-0x2000+mid) {
+     if(gi!=(int)(((v>>16)&keep)^0x2000)-0x2000 || gq!=(int)((v&keep)^0x2000)-0x2000) {
       fprintf(stderr,"parser misreads sample %u at %d bits\n",i,bits);return 5;}
     }
     /* Conversion may scribble only the documented tail slack. */

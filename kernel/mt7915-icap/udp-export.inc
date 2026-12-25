@@ -155,14 +155,18 @@ static void mt7915_iq_send_context(struct mt7915_iq_export *x, int bits, u16 ipi
 	mt7915_iq_xmit(x, cx);
 }
 
-/* Packed conversion (10 or 14 bits) of `count` samples, a multiple of eight. The packer works
- * on eight contiguous samples at a time; a group split between fragments is
- * gathered first. */
-static int mt7915_iq_convert_packed(struct sk_buff *in,
-				    struct skb_seq_state *st, unsigned offset,
-				    unsigned count, u8 *dst, int bits,
-				    unsigned stride)
+/* Convert `count` samples, a multiple of eight, of the selected RF path to
+ * `bits` per I and Q, directly from skb fragments. Native buffers use a verified
+ * per-run word stride: 4 for dense path0, 8 for alternating paths. The RF profile
+ * selects this independently of the wire sample format. The packer works on eight
+ * contiguous samples at a time; a group split between fragments is gathered
+ * first. */
+static int mt7915_iq_convert(struct sk_buff *in, struct skb_seq_state *st,
+			     unsigned offset, unsigned count, u8 *dst, int bits,
+			     unsigned stride)
 {
+	if (count % 8)
+		return -EINVAL;
 	while (count) {
 		const u8 *src;
 		unsigned available = skb_seq_read(offset, &src, st);
@@ -181,50 +185,6 @@ static int mt7915_iq_convert_packed(struct sk_buff *in,
 		count -= groups * 8;
 	}
 	return 0;
-}
-
-/* Convert the selected RF path directly from skb fragments. Native buffers
- * use a verified per-run word stride: 4 for dense path0, 8 for alternating
- * paths. The RF profile selects this independently of the wire sample format.
- * Sequential mapping also works if a sample crosses a fragment boundary. */
-static int mt7915_iq_convert(struct sk_buff *in, struct skb_seq_state *st,
-                            unsigned offset, unsigned count, u8 *dst, int bits, unsigned stride)
-{
-    if (bits % 8)
-        return mt7915_iq_convert_packed(in, st, offset, count, dst, bits, stride);
-    while (count) {
-        const u8 *src;
-        unsigned available = skb_seq_read(offset, &src, st);
-        unsigned n = min(count, available / stride), i;
-        if (!n) {
-            u8 word[4];
-            u32 v;
-            if (skb_copy_bits(in, 44 + offset, word, 4)) return -EINVAL;
-            v = get_unaligned_le32(word);
-            if (bits == 16) { put_unaligned_be32((v << 2) & 0xfffcfffc, dst); dst += 4; }
-            else { *dst++ = v >> 22; *dst++ = v >> 6; }
-            offset += stride; count--; continue;
-        }
-        for (i = 0; i + 1 < n; i += 2, src += 2 * stride) {
-            u32 a = get_unaligned_le32(src), b = get_unaligned_le32(src + stride);
-            if (bits == 16) {
-                u64 pair = ((u64)a << 32) | b;
-                put_unaligned_be64((pair << 2) & 0xfffcfffcfffcfffcULL, dst);
-                dst += 8;
-            } else {
-                put_unaligned_le32(((a >> 22) & 0xff) | ((a << 2) & 0xff00) |
-                                  ((b >> 6) & 0xff0000) | ((b << 18) & 0xff000000), dst);
-                dst += 4;
-            }
-        }
-        if (i < n) {
-            u32 v = get_unaligned_le32(src);
-            if (bits == 16) { put_unaligned_be32((v << 2) & 0xfffcfffc, dst); dst += 4; }
-            else { *dst++ = v >> 22; *dst++ = v >> 6; }
-        }
-        offset += n * stride; count -= n;
-    }
-    return 0;
 }
 
 static int mt7915_iq_worker(void *arg)

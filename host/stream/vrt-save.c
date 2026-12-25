@@ -3,8 +3,8 @@
  *
  * vrt-save — minimal VITA 49 (VRT) receiver for validation. Binds a UDP port and
  * writes interleaved int16 I,Q (host order) to a file for offline spectrum
- * analysis, whatever the wire format: Ci8 and packed 14-bit are scaled to the
- * same left-justified int16 range as Ci16. Exits 1 if the stream stops for 2 s
+ * analysis, whatever the wire format: Ci8 and the packed formats are scaled to
+ * the same left-justified int16 range as Ci16. Exits 1 if the stream stops for 2 s
  * before SAMPLES complex samples have arrived.
  *
  *   vrt-save PORT OUTFILE SAMPLES
@@ -18,18 +18,22 @@
 
 #include "vrt-parse.h"
 
-/* One packet's samples at a time, to keep up with 40 Msps. */
+/* One packet's samples at a time, to keep up with 40 Msps. Ci16 is copied bit
+ * for bit: it may carry more than the radio's 14 bits.
+ */
 static void decode(const struct vrt_state *s, const uint8_t *p, size_t count, int16_t *iq)
 {
-	if (s->packed)
-		for (size_t k = 0; k < 2 * count; k++)
-			iq[k] = (int16_t)(vrt_get14(p, k * 14) * 4);
-	else if (s->bits == 16)
+	if (!s->packed && s->bits == 16) {
 		for (size_t k = 0; k < 2 * count; k++)
 			iq[k] = (int16_t)(p[2 * k] << 8 | p[2 * k + 1]);
-	else
-		for (size_t k = 0; k < 2 * count; k++)
-			iq[k] = (int16_t)((int8_t)p[k] * 256);
+		return;
+	}
+	for (size_t k = 0; k < count; k++) {
+		int i, q;
+		vrt_sample(s, p, k, &i, &q);
+		iq[2 * k] = (int16_t)(i * 4);       /* 14 bits left-justified in int16 */
+		iq[2 * k + 1] = (int16_t)(q * 4);
+	}
 }
 
 int main(int argc, char **argv)

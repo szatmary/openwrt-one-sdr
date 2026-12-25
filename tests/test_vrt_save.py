@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""vrt-save records what iq-vita49 sends, in both formats, and gives up on a dead stream."""
+"""vrt-save records every wire format as int16, and gives up on a dead stream."""
 import os
 from pathlib import Path
 import signal
@@ -67,17 +67,38 @@ class Record(unittest.TestCase):
         self.assertEqual(code, 0, errors)
         self.assertEqual(data, struct.pack('=hh', 400, -800) * 8)
 
-    def test_records_faster_than_a_40_msps_radio(self):
+    def test_packed10_is_scaled_to_int16(self):
+        def send(port, saver):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            fmt = (1 << 31) | (1 << 29) | (9 << 6) | 9
+            sock.sendto(struct.pack('>IIIQQII', 0x40000009, 1, (1 << 27) | (1 << 21) | (1 << 15),
+                                    2437000000 << 20, 40000000 << 20, fmt, 0), ('127.0.0.1', port))
+            bits = ''.join(format(v & 0x3FF, '010b') for v in (25, -50) * 8)
+            body = int(bits, 2).to_bytes(20, 'big')
+            sock.sendto(struct.pack('>II', 0x10000000 | 7, 1) + body, ('127.0.0.1', port))
+            sock.close()
+        code, data, errors = self.record(None, None, 8, send)
+        self.assertEqual(code, 0, errors)
+        # Each value is the middle of its 16-wide range on the 14-bit scale.
+        self.assertEqual(data, struct.pack('=hh', (25 * 16 + 8) * 4, (-50 * 16 + 8) * 4) * 8)
+
+    def test_records_ci8_faster_than_a_40_msps_radio(self):
+        self.assert_keeps_up(width=8, link_efficient=0)
+
+    def test_records_packed10_faster_than_a_40_msps_radio(self):
+        self.assert_keeps_up(width=10, link_efficient=1)
+
+    def assert_keeps_up(self, width, link_efficient):
         # Queued in batches while the recorder is stopped, so the CPU time is the
         # work per packet and not wakeups. A batch fits Linux's default buffer.
         batches, batch, per_packet = 30, 150, 512
         packets = batches * batch
         def send(port, saver):
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            fmt = (1 << 29) | (7 << 6) | 7
+            fmt = (link_efficient << 31) | (1 << 29) | ((width - 1) << 6) | (width - 1)
             sock.sendto(struct.pack('>IIIQQII', 0x40000009, 1, (1 << 27) | (1 << 21) | (1 << 15),
                                     2437000000 << 20, 40000000 << 20, fmt, 0), ('127.0.0.1', port))
-            body = bytes(2 * per_packet)
+            body = bytes(width * per_packet // 4)
             for n in range(packets):
                 if n % batch == 0:
                     os.kill(saver.pid, signal.SIGSTOP)

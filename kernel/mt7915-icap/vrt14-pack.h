@@ -12,8 +12,7 @@
  *
  * Bits below [8] hold leftovers that the next store overwrites.
  *
- * Integer registers only, scheduled for the in-order Cortex-A53. NEON needs
- * fewer instructions but about twice the cycles there.
+ * Integer registers only, scheduled for the in-order Cortex-A53.
  */
 #ifndef MT7915_VRT14_PACK_H
 #define MT7915_VRT14_PACK_H

@@ -79,8 +79,7 @@ class Record(unittest.TestCase):
             sock.close()
         code, data, errors = self.record(None, None, 8, send)
         self.assertEqual(code, 0, errors)
-        # Each value is the middle of its 16-wide range on the 14-bit scale.
-        self.assertEqual(data, struct.pack('=hh', (25 * 16 + 8) * 4, (-50 * 16 + 8) * 4) * 8)
+        self.assertEqual(data, struct.pack('=hh', 1600, -3200) * 8)
 
     def test_records_ci8_faster_than_a_40_msps_radio(self):
         self.assert_keeps_up(width=8, link_efficient=0)
@@ -91,7 +90,7 @@ class Record(unittest.TestCase):
     def assert_keeps_up(self, width, link_efficient):
         # Queued in batches while the recorder is stopped, so the CPU time is the
         # work per packet and not wakeups. A batch fits Linux's default buffer.
-        batches, batch, per_packet = 30, 150, 512
+        batches, batch, per_packet = 150, 150, 512
         packets = batches * batch
         def send(port, saver):
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

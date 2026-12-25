@@ -38,14 +38,17 @@ static inline int vrt_get(const uint8_t *p, size_t bitpos, unsigned width) {
     return (int)(v ^ (1u << (width - 1u))) - (1 << (width - 1u));   /* sign-extend */
 }
 /* Sample k of a data packet's payload as I and Q in the radio's native 14-bit
- * scale, whatever the wire format.
+ * scale, whatever the wire format. A packed value narrower than 14 bits is the
+ * top bits of a native one, so it decodes to the middle of the range of values
+ * it stands for, which leaves no DC offset.
  */
 static inline void vrt_sample(const struct vrt_state *s, const uint8_t *p,
                               size_t k, int *i, int *q) {
     if (s->packed) {
         unsigned w = s->bits;
-        *i = vrt_get(p, k*2*w, w) * (1 << (14u - w));
-        *q = vrt_get(p, k*2*w + w, w) * (1 << (14u - w));
+        int step = 1 << (14u - w);
+        *i = vrt_get(p, k*2*w, w) * step + step / 2;
+        *q = vrt_get(p, k*2*w + w, w) * step + step / 2;
     } else if (s->bits == 16) {   /* 14 bits left-justified in int16 */
         *i = (int16_t)((p[k*4]   << 8) | p[k*4+1]) >> 2;
         *q = (int16_t)((p[k*4+2] << 8) | p[k*4+3]) >> 2;

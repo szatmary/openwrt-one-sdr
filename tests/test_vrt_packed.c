@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT
  * Round-trips the packed (link-efficient) VITA profiles through the shared
  * parser: a context packet selects the width, a data packet carries known
- * signed I/Q, and vrt_sample must return every value in the 14-bit scale.
+ * signed I/Q, and vrt_sample must return every value in the 14-bit scale: at
+ * the middle of the range of native values that the wire value stands for.
  */
 #include "vrt-parse.h"
 #include <stdio.h>
@@ -50,11 +51,12 @@ static int round_trip(unsigned width) {
     if (vrt_parse(data, words*4, &st, &pk) != 2) { puts("FAIL: data rejected"); return 1; }
     if ((int)pk.count != n) { printf("FAIL: count %zu != %d\n", pk.count, n); return 1; }
     for (int k = 0; k < n; k++) {
-        int i, q, scale = 1 << (14 - width);
+        int i, q, scale = 1 << (14 - width), mid = scale / 2;
         vrt_sample(&st, pk.samples, (size_t)k, &i, &q);
-        if (i != iq[k][0]*scale || q != iq[k][1]*scale) {
+        const int wi = iq[k][0]*scale + mid, wq = iq[k][1]*scale + mid;
+        if (i != wi || q != wq) {
             printf("FAIL: width %u sample %d got (%d,%d) want (%d,%d)\n",
-                   width, k, i, q, iq[k][0]*scale, iq[k][1]*scale);
+                   width, k, i, q, wi, wq);
             return 1;
         }
     }
@@ -65,7 +67,7 @@ static int round_trip(unsigned width) {
     if (vrt_parse(data, bytes, &st, &pk) != 0 || st.next_count != next) {
         puts("FAIL: padded packet accepted"); return 1;
     }
-    printf("PASS: packed %u-bit context + data round-trip, all samples exact\n", width);
+    printf("PASS: packed %u-bit context + data round-trip\n", width);
     return 0;
 }
 

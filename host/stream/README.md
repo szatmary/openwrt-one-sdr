@@ -42,8 +42,9 @@ into int16; the packed 14-bit profile carries the same samples with no padding â
 12 % smaller than Ci16 (the headroom that lets a higher rate fit the link). The
 bridges decode all of them, and the board's exporter sends it as `vrt14`.
 `vrt10` packs the top 10 of the 14 bits the same way (20 bits per complex
-sample): about 846 Mbit/s on the wire at 40 Msps, within 1 GbE. This project's
-packed subset
+sample): about 846 Mbit/s on the wire at 40 Msps, within 1 GbE. The receiver
+decodes each 10-bit value to the middle of the range it stands for, so the
+dropped bits leave no DC offset. This project's packed subset
 requires eight-sample groups (payload length a multiple of 28 bytes, or 20 for
 10-bit), with no tail
 padding. It does not carry a pad-bit count. Arbitrarily padding a seven-sample

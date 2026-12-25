@@ -67,7 +67,7 @@ for binary in sys.argv[1:]:
         wait_for(lambda:u64(136)>run and u64(144)>=1)
         # Packed widths reach the ring in its 14-bit scale.
         seq=25
-        for bits,sent,ring in ((10,(25,-50),(400,-800)),(14,(400,-800),(400,-800))):
+        for bits,sent,ring in ((10,(25,-50),(408,-792)),(14,(400,-800),(400,-800))):
             run=u64(136)
             send(context(80000000,bits))
             for i in range(seq,seq+4): send(packed(i,bits,*sent))

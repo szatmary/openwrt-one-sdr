@@ -17,8 +17,7 @@
  *   14 bits  [27:0]                   s0 [63:36], s1 [35:8]
  *   10 bits  [29:10]                  s0 [63:44], s1 [43:24]
  *
- * Integer registers only, scheduled for the in-order Cortex-A53. NEON needs
- * fewer instructions but about twice the cycles there.
+ * Integer registers only, scheduled for the in-order Cortex-A53.
  */
 #ifndef MT7915_VRT_PACK_H
 #define MT7915_VRT_PACK_H

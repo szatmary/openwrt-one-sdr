@@ -842,7 +842,7 @@
 +};
 --- /dev/null
 +++ b/mt7915/vrt-pack.h
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,119 @@
 +/* SPDX-License-Identifier: ISC
 + * Pack native MT7981 sample words into the VITA 49 link-efficient profiles:
 + * per complex sample I then Q, MSB first, no padding, 14 or 10 bits each.
@@ -862,8 +862,7 @@
 + *   14 bits  [27:0]                   s0 [63:36], s1 [35:8]
 + *   10 bits  [29:10]                  s0 [63:44], s1 [43:24]
 + *
-+ * Integer registers only, scheduled for the in-order Cortex-A53. NEON needs
-+ * fewer instructions but about twice the cycles there.
++ * Integer registers only, scheduled for the in-order Cortex-A53.
 + */
 +#ifndef MT7915_VRT_PACK_H
 +#define MT7915_VRT_PACK_H

@@ -210,22 +210,12 @@ int main(int argc, char **argv) {
             last_data = t;
             const uint8_t *p = pkt.samples;
             size_t nsamp = pkt.count;
-            unsigned bits = parser.bits;
-            bool packed = parser.packed;  // 14-bit link-efficient, 28 bits/complex
             datagrams++;
             store(&h->last_any_ns, t);
             for (unsigned k = 0; k < nsamp; k++) {
-                float fi, fq;
-                if (packed) {
-                    fi = (float)vrt_get14(p, (size_t)k*28);
-                    fq = (float)vrt_get14(p, (size_t)k*28 + 14);
-                } else if (bits == 16) {
-                    fi = (float)((int16_t)((p[k*4] << 8) | p[k*4+1]) >> 2);
-                    fq = (float)((int16_t)((p[k*4+2] << 8) | p[k*4+3]) >> 2);
-                } else {
-                    fi = (float)((int8_t)p[k*2] * 64);
-                    fq = (float)((int8_t)p[k*2+1] * 64);
-                }
+                int i, q;
+                vrt_sample(&parser, p, k, &i, &q);
+                float fi = (float)i, fq = (float)q;
                 if (dc_block) {
                     dc_i += kDcAlpha * (fi - dc_i);
                     dc_q += kDcAlpha * (fq - dc_q);

@@ -12,8 +12,16 @@ import time
 
 
 def context(rate=40000000,bits=16):
+    link=1<<31 if bits%8 else 0
     return struct.pack('>IIIQQII',0x40000009,1,(1<<27)|(1<<21)|(1<<15),
-        2437000000<<20,rate<<20,(1<<29)|((bits-1)<<6)|(bits-1),0)
+        2437000000<<20,rate<<20,link|(1<<29)|((bits-1)<<6)|(bits-1),0)
+
+def packed(seq,bits,i,q,count=512):
+    """A link-efficient data packet of `count` copies of one (i, q)."""
+    mask=(1<<bits)-1
+    pair=format(i&mask,f'0{bits}b')+format(q&mask,f'0{bits}b')
+    body=int(pair*count,2).to_bytes(count*bits//4,'big')
+    return struct.pack('>II',0x10000000|((seq&15)<<16)|(2+len(body)//4),1)+body
 
 def wait_for(fn):
     until=time.monotonic()+3
@@ -55,7 +63,16 @@ for binary in sys.argv[1:]:
         send(context(80000000))
         for i in range(17,25): send(samples(i))
         wait_for(lambda:u64(136)>run and u64(144)>=1)
-        print('PASS',binary,'malformed/truncated packets, samples, gap and rate-change boundaries')
+        # Packed widths reach the ring in its 14-bit scale.
+        seq=25
+        for bits,sent,ring in ((10,(25,-50),(408,-792)),(14,(400,-800),(400,-800))):
+            run=u64(136)
+            send(context(80000000,bits))
+            for i in range(seq,seq+4): send(packed(i,bits,*sent))
+            seq+=4
+            wait_for(lambda:u64(136)>run and u64(144)>=1)
+            assert struct.unpack_from('=hh',mem,offset)==ring,(bits,struct.unpack_from('=hh',mem,offset))
+        print('PASS',binary,'malformed/truncated packets, samples, gap, rate and format boundaries')
     finally:
         sock.close(); proc.terminate(); proc.wait(timeout=3)
         errors=proc.stderr.read().decode(); proc.stderr.close()

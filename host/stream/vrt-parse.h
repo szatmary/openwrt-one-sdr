@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * Bounds-checked parser for this project's timestamp-free Ci8/Ci16/packed14 profiles.
+ * Bounds-checked parser for this project's timestamp-free Ci8/Ci16/packed10/packed14 profiles.
  * Other VRT profiles are rejected, not guessed. Data needs preceding context.
  */
 #ifndef OWRT_VRT_PARSE_H
@@ -11,7 +11,7 @@
 struct vrt_state {
     uint32_t stream_id;
     uint64_t rate_fixed, freq_fixed;
-    unsigned bits, packed, next_count;  /* packed: 14-bit link-efficient payload */
+    unsigned bits, packed, next_count;  /* packed: link-efficient payload */
     int have_count;
 };
 struct vrt_packet {
@@ -25,17 +25,37 @@ static inline uint32_t vrt_u32(const uint8_t *p) {
 static inline uint64_t vrt_u64(const uint8_t *p) {
     return (uint64_t)vrt_u32(p)<<32 | vrt_u32(p+4);
 }
-/* Read one MSB-first signed 14-bit field at a bit offset. Reads only the two or
- * three bytes the field spans, so a payload sized to its sample count is not
- * over-read. Used for the packed 14-bit (28-bit/complex) link-efficient profile.
+/* Read one MSB-first signed field of `width` (<= 16) bits at a bit offset. Reads
+ * only the two or three bytes the field spans, so a payload sized to its sample
+ * count is not over-read. Used for the link-efficient profiles.
  */
-static inline int vrt_get14(const uint8_t *p, size_t bitpos) {
+static inline int vrt_get(const uint8_t *p, size_t bitpos, unsigned width) {
     size_t byte = bitpos >> 3; unsigned sh = bitpos & 7u;
     uint32_t v = ((uint32_t)p[byte] << 8) | p[byte+1];
     unsigned total = 16;
-    if (sh + 14u > 16u) { v = (v << 8) | p[byte+2]; total = 24; }
-    v = (v >> (total - sh - 14u)) & 0x3fffu;
-    return (int)(v ^ 0x2000u) - 0x2000;   /* sign-extend 14 bits */
+    if (sh + width > 16u) { v = (v << 8) | p[byte+2]; total = 24; }
+    v = (v >> (total - sh - width)) & ((1u << width) - 1u);
+    return (int)(v ^ (1u << (width - 1u))) - (1 << (width - 1u));   /* sign-extend */
+}
+/* Sample k of a data packet's payload as I and Q in the radio's native 14-bit
+ * scale, whatever the wire format. A packed value narrower than 14 bits is the
+ * top bits of a native one, so it decodes to the middle of the range of values
+ * it stands for, which leaves no DC offset.
+ */
+static inline void vrt_sample(const struct vrt_state *s, const uint8_t *p,
+                              size_t k, int *i, int *q) {
+    if (s->packed) {
+        unsigned w = s->bits;
+        int step = 1 << (14u - w);
+        *i = vrt_get(p, k*2*w, w) * step + step / 2;
+        *q = vrt_get(p, k*2*w + w, w) * step + step / 2;
+    } else if (s->bits == 16) {   /* 14 bits left-justified in int16 */
+        *i = (int16_t)((p[k*4]   << 8) | p[k*4+1]) >> 2;
+        *q = (int16_t)((p[k*4+2] << 8) | p[k*4+3]) >> 2;
+    } else {
+        *i = (int8_t)p[k*2] * 64;
+        *q = (int8_t)p[k*2+1] * 64;
+    }
 }
 /* Returns 0 for malformed/unsupported, 1 for context, 2 for signal data.
  * Invalid input never changes state. Packet counter wraps at 16: a loss of
@@ -57,11 +77,11 @@ static inline int vrt_parse(const uint8_t *d, size_t n,
         if ((cif & ~0x80000000u) != ((1u<<27)|(1u<<21)|(1u<<15))) return 0;
         fmt = vrt_u32(d+28); width = (fmt & 0x3fu)+1;
         /* Ci8/Ci16 are processing-efficient (one sample per item, byte-aligned);
-         * 14-bit is link-efficient packed (bit 31 set, 28 bits per complex). */
+         * 10 and 14-bit are link-efficient packed (bit 31 set). */
         if (width == 8 || width == 16) {
             if (fmt != ((1u<<29)|((width-1)<<6)|(width-1))) return 0;
             next.packed = 0;
-        } else if (width == 14) {
+        } else if (width == 10 || width == 14) {
             if (fmt != ((1u<<31)|(1u<<29)|((width-1)<<6)|(width-1))) return 0;
             next.packed = 1;
         } else return 0;
@@ -79,13 +99,13 @@ static inline int vrt_parse(const uint8_t *d, size_t n,
         return 1;
     }
     if (type != 1 || !s->bits || vrt_u32(d+4) != s->stream_id || n == 8) return 0;
-    /* This timestamp/class-ID-free packed14 profile carries no pad-bit count.
-     * Require whole groups of eight complex samples (28 bytes), without tail
-     * padding. Otherwise seven samples padded to 32-bit words can look like
+    /* These timestamp/class-ID-free packed profiles carry no pad-bit count.
+     * Require whole groups of eight complex samples (2 * width bytes), without
+     * tail padding. Otherwise seven samples padded to 32-bit words can look like
      * eight, and the receiver cannot recover the intended sample count. */
-    if (s->packed && (n-8) % 28u) return 0;
+    if (s->packed && (n-8) % (2u*s->bits)) return 0;
     p->samples = d+8;
-    p->count = s->packed ? ((size_t)(n-8)*8u)/28u : (n-8)/(s->bits/4);
+    p->count = s->packed ? ((size_t)(n-8)*4u)/s->bits : (n-8)/(s->bits/4);
     p->boundary = s->have_count && ((h>>16)&15) != s->next_count;
     s->next_count = (((h>>16)&15)+1)&15;
     s->have_count = 1;

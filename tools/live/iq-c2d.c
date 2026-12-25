@@ -9,7 +9,7 @@
  * Line protocol on UDP (default :4992), one request per datagram:
  *   DISCOVER                                  -> SDR <capabilities>
  *   STATUS                                    -> OK <iq_udp status line>
- *   START [port=P] [rate=40] [freq=HZ] [fmt=vrt16|vrt8|iqd1] [packets=N]
+ *   START [port=P] [rate=40] [freq=HZ] [fmt=vrt16|vrt14|vrt10|vrt8|iqd1] [packets=N]
  *                                             -> OK streaming to IP:PORT ...
  *   STOP                                      -> OK stopped
  *   TUNE freq=HZ                              -> OK tuned freq=HZ capture=stopped
@@ -30,7 +30,7 @@
 
 #define CTRL_PORT 4992
 #define START_SH  "/root/iq-udp-start.sh"
-#define BEACON    "SDR model=openwrt-one bands=2g,5g rates=40 formats=vrt16,vrt8,iqd1 ctrl=4992 stream=4991"
+#define BEACON    "SDR model=openwrt-one bands=2g,5g rates=40 formats=vrt16,vrt14,vrt10,vrt8,iqd1 ctrl=4992 stream=4991"
 
 static const char *debugfs_iq_udp(char *buf, size_t n)
 {
@@ -193,7 +193,7 @@ int main(void)
                 if (!digits(port) || strtoull(port,NULL,10)<1 || strtoull(port,NULL,10)>65535 ||
                     !digits(pkts) || strtoull(pkts,NULL,10)<1 || strtoull(pkts,NULL,10)>40000000 ||
                     strcmp(rate,default_rate) || strcmp(freq,default_freq) ||
-                    (strcmp(fmt,"vrt16") && strcmp(fmt,"vrt8") && strcmp(fmt,"iqd1"))) {
+                    (strcmp(fmt,"vrt16") && strcmp(fmt,"vrt14") && strcmp(fmt,"vrt10") && strcmp(fmt,"vrt8") && strcmp(fmt,"iqd1"))) {
                     snprintf(reply,sizeof(reply),"ERR invalid request or rate/frequency differs from active profile");
                 } else if (!arp_lookup(peer,mac,iface) || !src_for(peer,src)) {
                     snprintf(reply,sizeof(reply),"ERR no direct neighbor/route for %s",peer);

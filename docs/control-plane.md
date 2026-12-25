@@ -42,8 +42,8 @@ the userspace relay but is not a zero-copy capture-to-Ethernet DMA path. MAC
 TX-disable reduced contention without eliminating residual stalls or losses.
 
 At 80 Msps, 16-bit I plus 16-bit Q requires 2.56 Gb/s before packet overhead,
-which exceeds 2.5 GbE. Packing the native 14-bit components would reduce sample
-payload to 2.24 Gb/s, but such transport is not implemented or validated here.
+which exceeds 2.5 GbE. Packing the native 14-bit components (`vrt14`) reduces
+sample payload to 2.24 Gb/s, but 80 Msps has not been validated here.
 Moving to 5 GHz alone does not remove these capture, CPU or link constraints.
 
 ## Continuity in the viewer

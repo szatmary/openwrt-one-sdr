@@ -10,9 +10,14 @@
  *                     full 14-bit capture resolution left-justified into 16
  *                     bits; a periodic IF-Context packet announces RF
  *                     frequency, sample rate and data format.
+ *   vrt14           - as vrt16, but the 14 bits packed back to back (28 bits
+ *                     per complex sample, link-efficient); see vrt-pack.h.
+ *   vrt10           - as vrt14, with the top 10 bits of I and Q (20 bits per
+ *                     complex sample), which fits 40 Msps into 1 GbE.
  * Optional ninth config token: native word stride in bytes (4 default or 8).
  * A native sample word packs signed 14-bit I in bits [29:16] and 14-bit Q in
- * bits [13:0]. CI8 keeps the top 8 bits of each; Ci16 left-justifies the 14.
+ * bits [13:0]. CI8 keeps the top 8 bits of each; Ci16 left-justifies the 14;
+ * packed14 sends them as they are and packed10 keeps the top 10 of each.
  * IQD1 header (32 bytes, little endian): magic, run, sequence, offset(u16),
  * samples(u16), nominal rate, format(u16)=1(CI8), flags(u16), source, reserved.
  */
@@ -25,6 +30,7 @@
 #include <linux/wait.h>
 #include <net/ip.h>
 #include <net/net_namespace.h>
+#include "vrt-pack.h"
 
 struct mt7915_iq_export {
 	struct net_device *netdev;
@@ -44,6 +50,22 @@ struct mt7915_iq_export {
 #define IQ_FMT_IQD1  0
 #define IQ_FMT_VRT8  1
 #define IQ_FMT_VRT16 2
+#define IQ_FMT_VRT14 3
+#define IQ_FMT_VRT10 4
+/* Wire formats by IQ_FMT_*: debugfs token, bits per I or Q, header bytes and
+ * samples per datagram. Each VRT chunk fills a 1500-byte MTU as far as its
+ * format allows; packed formats also need groups of eight samples. */
+static const struct mt7915_iq_format {
+	const char *name;
+	u8 bits, header;
+	u16 chunk;
+} mt7915_iq_formats[] = {
+	[IQ_FMT_IQD1]  = { "iqd1",   8, 32, 512 },
+	[IQ_FMT_VRT8]  = { "vrt8",   8,  8, 720 },
+	[IQ_FMT_VRT16] = { "vrt16", 16,  8, 360 },
+	[IQ_FMT_VRT14] = { "vrt14", 14,  8, 416 },
+	[IQ_FMT_VRT10] = { "vrt10", 10,  8, 584 },
+};
 static DEFINE_MUTEX(mt7915_iq_config_lock);
 
 /* Build an Ethernet/IPv4/UDP skb with headers set; caller skb_put()s payload. */
@@ -54,7 +76,8 @@ static struct sk_buff *mt7915_iq_skb(struct mt7915_iq_export *x,
 	struct ethhdr *eth;
 	struct iphdr *ip;
 	struct udphdr *udp;
-	struct sk_buff *out = alloc_skb(LL_RESERVED_SPACE(x->netdev) + 6 + size, GFP_KERNEL);
+	struct sk_buff *out = alloc_skb(LL_RESERVED_SPACE(x->netdev) + 6 + size +
+					 MT7915_IQ_PACK_SLACK, GFP_KERNEL);
 
 	if (!out)
 		return NULL;
@@ -104,6 +127,16 @@ static void mt7915_iq_xmit(struct mt7915_iq_export *x, struct sk_buff *out)
 	else atomic64_inc(&x->tx_errors);
 }
 
+/* VITA 49 data packet payload format, first word: complex signed fixed-point,
+ * item and packing field width (both minus one; omitting the packing width
+ * falsely declares 1 bit), and link-efficient packing for widths that are not whole bytes. */
+static u32 mt7915_iq_format_word(int bits)
+{
+	u32 packing = bits % 8 ? 1u << 31 : 0;
+
+	return packing | (1u << 29) | (((u32)bits - 1u) << 6) | ((u32)bits - 1u);
+}
+
 /* VITA 49 IF-Context: RF reference frequency, sample rate, data format.
  * Receivers block until they see this, then auto-detect the stream. */
 static void mt7915_iq_send_context(struct mt7915_iq_export *x, int bits, u16 ipid)
@@ -117,11 +150,37 @@ static void mt7915_iq_send_context(struct mt7915_iq_export *x, int bits, u16 ipi
 	put_unaligned_be32((1u<<27)|(1u<<21)|(1u<<15), q+8); /* RF freq | rate | format */
 	put_unaligned_be64((s64)(x->freq << 20), q + 12);    /* Hz, 20-bit fraction */
 	put_unaligned_be64((s64)((u64)x->rate << 20), q + 20);
-	/* Complex signed samples: item width AND packing-field width. Both fields
-	 * encode width minus one; omitting packing width falsely declares 1 bit. */
-	put_unaligned_be32((1u << 29) | (((u32)bits - 1u) << 6) | ((u32)bits - 1u), q + 28);
+	put_unaligned_be32(mt7915_iq_format_word(bits), q + 28);
 	put_unaligned_be32(0, q + 32);
 	mt7915_iq_xmit(x, cx);
+}
+
+/* Packed conversion (10 or 14 bits) of `count` samples, a multiple of eight. The packer works
+ * on eight contiguous samples at a time; a group split between fragments is
+ * gathered first. */
+static int mt7915_iq_convert_packed(struct sk_buff *in,
+				    struct skb_seq_state *st, unsigned offset,
+				    unsigned count, u8 *dst, int bits,
+				    unsigned stride)
+{
+	while (count) {
+		const u8 *src;
+		unsigned available = skb_seq_read(offset, &src, st);
+		unsigned groups = min(count, available / stride) / 8;
+		u8 split[64];
+
+		if (!groups) {
+			if (skb_copy_bits(in, 44 + offset, split, 8 * stride))
+				return -EINVAL;
+			src = split;
+			groups = 1;
+		}
+		mt7915_iq_pack(dst, src, groups, stride, bits);
+		dst += groups * 2 * bits;
+		offset += groups * 8 * stride;
+		count -= groups * 8;
+	}
+	return 0;
 }
 
 /* Convert the selected RF path directly from skb fragments. Native buffers
@@ -131,6 +190,8 @@ static void mt7915_iq_send_context(struct mt7915_iq_export *x, int bits, u16 ipi
 static int mt7915_iq_convert(struct sk_buff *in, struct skb_seq_state *st,
                             unsigned offset, unsigned count, u8 *dst, int bits, unsigned stride)
 {
+    if (bits % 8)
+        return mt7915_iq_convert_packed(in, st, offset, count, dst, bits, stride);
     while (count) {
         const u8 *src;
         unsigned available = skb_seq_read(offset, &src, st);
@@ -216,17 +277,17 @@ static int mt7915_iq_worker(void *arg)
 				mt7915_iq_xmit(x, out);
 			}
 			} else {
-				int bits = (x->fmt == IQ_FMT_VRT16) ? 16 : 8;
-				int bps = (bits == 16) ? 4 : 2;
+				int bits = mt7915_iq_formats[x->fmt].bits;
 				/* MTU-safe chunks; sample count depends on the selected native lane. */
-				int chunk = bits == 16 ? 360 : 720;
+				int chunk = mt7915_iq_formats[x->fmt].chunk;
 				int nchunks = DIV_ROUND_UP(samples, chunk);
 				int c;
 				for (c = 0; c < nchunks; c++) {
 					struct sk_buff *out;
 					u8 *p, *d;
 					int nsamples = min(chunk, (int)samples - c * chunk);
-					unsigned int payload = 8 + nsamples * bps;
+					unsigned int bytes = nsamples * bits / 4;
+					unsigned int payload = 8 + bytes;
 
 					if ((x->sig_ctr++ % 128) == 0)
 						mt7915_iq_send_context(x, bits, seq*8+c);
@@ -235,9 +296,9 @@ static int mt7915_iq_worker(void *arg)
 					p = skb_put(out, 8);
 					/* Preserve raw-source discontinuities in the VRT count. */
 					put_unaligned_be32((1u<<28) | (((seq*nchunks+c)&15)<<16)
-						| (2u + (u32)nsamples*bps/4), p); /* Signal-Data, w/ SID */
+						| (2u + bytes/4), p); /* Signal-Data, w/ SID */
 					put_unaligned_be32(1, p + 4);          /* stream ID */
-					d = skb_put(out, nsamples * bps);
+					d = skb_put(out, bytes);
                     skb_prepare_seq_read(in, 44, 44 + 8192, &seqst);
                     convert_ret = mt7915_iq_convert(in, &seqst, c * chunk * x->stride, nsamples, d, bits, x->stride);
                     /* kmap_atomic mappings must end before xmit can reschedule. */
@@ -298,6 +359,11 @@ void mt7915_iq_stop(struct mt7915_dev *dev)
 	mt7915_iq_stop_locked(dev);
 	mutex_unlock(&mt7915_iq_config_lock);
 }
+/* IPv4 + UDP + the format's header and a full chunk. */
+static unsigned mt7915_iq_min_mtu(const struct mt7915_iq_format *f)
+{
+	return 20 + 8 + f->header + f->chunk * f->bits / 4;
+}
 static ssize_t mt7915_iq_config_write(struct file *file, const char __user *user,
 				    size_t count, loff_t *pos)
 {
@@ -325,15 +391,14 @@ static ssize_t mt7915_iq_config_write(struct file *file, const char __user *user
 	    !mac_pton(mac,x->mac) || !is_valid_ether_addr(x->mac)) goto free;
 	x->fmt = IQ_FMT_IQD1;
 	if (nf>=8) {
-		if (!strcmp(fmt,"vrt16")) x->fmt=IQ_FMT_VRT16;
-		else if (!strcmp(fmt,"vrt8")) x->fmt=IQ_FMT_VRT8;
-		else if (strcmp(fmt,"iqd1")) goto free;
+		while (strcmp(fmt, mt7915_iq_formats[x->fmt].name))
+			if (++x->fmt == ARRAY_SIZE(mt7915_iq_formats)) goto free;
 	}
 	x->freq = (nf>=7 && freq) ? freq : 2437000000ULL;
 	x->netdev=dev_get_by_name(&init_net,iface);
 	if (!x->netdev) { ret=-ENODEV; goto free; }
 	if (!netif_running(x->netdev) || x->netdev->type!=ARPHRD_ETHER ||
-	    x->netdev->mtu < (x->fmt==IQ_FMT_IQD1 ? 1084 : 1476)) goto put;
+	    x->netdev->mtu < mt7915_iq_min_mtu(&mt7915_iq_formats[x->fmt])) goto put;
 	x->stride=stride;
 	x->port=htons(port); x->rate=rate; x->run=(u32)ktime_get_ns();
 	skb_queue_head_init(&x->queue); init_waitqueue_head(&x->wait);
@@ -362,7 +427,7 @@ static ssize_t mt7915_iq_config_read(struct file *file,char __user *user,
 	x=rcu_dereference_protected(dev->iq_export,lockdep_is_held(&mt7915_iq_config_lock));
 	if (!x) n=scnprintf(text,sizeof(text),"stopped\n");
 	else n=scnprintf(text,sizeof(text),"run=%u fmt=%s freq=%llu rate=%u stride=%u received=%lld dropped=%lld sent=%lld tx_errors=%lld queued=%u rx_pid=%d tx_busy=%lld\n",
-		x->run,x->fmt==IQ_FMT_VRT16?"vrt16":x->fmt==IQ_FMT_VRT8?"vrt8":"iqd1",
+		x->run,mt7915_iq_formats[x->fmt].name,
 		x->freq,x->rate,x->stride,atomic64_read(&x->received),atomic64_read(&x->dropped),
 		atomic64_read(&x->sent),atomic64_read(&x->tx_errors),skb_queue_len(&x->queue),
 		dev->mt76.napi[MT_RXQ_MCU].thread ? task_pid_nr(dev->mt76.napi[MT_RXQ_MCU].thread) : 0,

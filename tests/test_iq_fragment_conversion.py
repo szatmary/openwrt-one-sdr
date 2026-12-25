@@ -2,7 +2,7 @@
 """Exercise the actual driver conversion helpers: every wire format, both native
 strides, arbitrary skb boundaries, and the format word the host parser reads.
 
-The packed (10 and 14-bit) paths are AArch64 assembly, so this needs an AArch64 compiler and
+The conversion is AArch64 assembly, so this needs an AArch64 compiler and
 machine. Elsewhere: CC="aarch64-linux-gnu-gcc -static" with qemu-user binfmt.
 """
 from pathlib import Path
@@ -11,7 +11,7 @@ root=Path(__file__).resolve().parents[1]
 s=(root/'kernel/mt7915-icap/udp-export.inc').read_text()
 s=s[s.index('static u32 mt7915_iq_format_word'):s.index('static int mt7915_iq_worker')]
 # The helpers under test, without the context sender that sits between them.
-s=(s[:s.index('/* VITA 49 IF-Context')] + s[s.index('/* Packed conversion'):])
+s=(s[:s.index('/* VITA 49 IF-Context')] + s[s.index('/* Convert `count` samples'):])
 prefix=r'''
 #include <stdint.h>
 #include <string.h>
@@ -33,7 +33,6 @@ static int skb_copy_bits(struct sk_buff *s,unsigned off,void *p,unsigned n) {
     memcpy(p,s->data+off,n); return 0;
 }
 static u32 get_unaligned_le32(const void *p) { u32 n;memcpy(&n,p,4);return n; }
-static void put_unaligned_le32(u32 v,void *p) {memcpy(p,&v,4);}
 static void put_unaligned_be32(u32 v,void *p) {v=__builtin_bswap32(v);memcpy(p,&v,4);}
 static void put_unaligned_be64(u64 v,void *p) {v=__builtin_bswap64(v);memcpy(p,&v,8);}
 '''
@@ -58,6 +57,11 @@ int main(void) {
  struct sk_buff skb; struct skb_seq_state st={.skb=&skb};
  static u8 out[8192+64], expected[8192+64];
  for(unsigned i=0;i<sizeof(skb.data);i++) skb.data[i]=rand(); /* spare bits too */
+ for(unsigned f=0;f<4;f++) {   /* whole groups of eight samples only */
+  st.split=8192; memset(out,0xa5,sizeof(out));
+  if(mt7915_iq_convert(&skb,&st,0,12,out,formats[f],4)!=-EINVAL || out[0]!=0xa5) {
+   fprintf(stderr,"a count of 12 was accepted at %d bits\n",formats[f]);return 6;}
+ }
  for(unsigned f=0;f<4;f++) {
   int bits=formats[f];
   if(!check_format_word(bits)) {fprintf(stderr,"parser rejects format word for %d bits\n",bits);return 3;}
@@ -88,8 +92,8 @@ int main(void) {
      if(gi!=(int)(((v>>16)&keep)^0x2000)-0x2000 || gq!=(int)((v&keep)^0x2000)-0x2000) {
       fprintf(stderr,"parser misreads sample %u at %d bits\n",i,bits);return 5;}
     }
-    /* Conversion may scribble only the documented tail slack. */
-    for(unsigned i=bytes+MT7915_IQ_PACK_SLACK;i<sizeof(out);i++)
+    /* Conversion may scribble only the documented tail slack, and only when packing. */
+    for(unsigned i=bytes+(bits%8?MT7915_IQ_PACK_SLACK:0);i<sizeof(out);i++)
      if(out[i]!=0xa5) {fprintf(stderr,"overrun at +%u bits %d\n",i-bytes,bits);return 4;}
    }
   }
